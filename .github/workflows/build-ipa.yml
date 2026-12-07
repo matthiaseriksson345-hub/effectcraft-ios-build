@@ -1,0 +1,89 @@
+name: Build IPA
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      bundle_id:
+        description: "Bundle identifier"
+        default: "com.example.effectcraft"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Get the EffectCraft web build
+        run: |
+          set -euo pipefail
+          mkdir -p build/www_src
+          echo "Downloading official EffectCraft v0.26.0 web build..."
+          curl -fsSL -o build/effectcraft-web-0.26.0.zip \
+            "https://github.com/storytold/effectcraft/releases/download/v0.26.0/effectcraft-web-0.26.0.zip"
+          ls -lh build/effectcraft-web-0.26.0.zip
+          unzip -q build/effectcraft-web-0.26.0.zip -d build/www_src
+          INDEX=$(find build/www_src -maxdepth 3 -name index.html | head -n1)
+          if [ -z "$INDEX" ]; then
+            echo "ERROR: no index.html found after unzip"
+            find build/www_src -type f | head -50
+            exit 1
+          fi
+          echo "WWW=$(dirname "$INDEX")" >> "$GITHUB_ENV"
+          echo "APP_VERSION=0.26.0" >> "$GITHUB_ENV"
+
+      - name: Build the app
+        env:
+          BUNDLE_ID: ${{ github.event.inputs.bundle_id || 'com.example.effectcraft' }}
+        run: |
+          set -euo pipefail
+          APP="build/Payload/EffectCraft.app"
+          mkdir -p "$APP"
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          echo "SDK: $SDK"
+
+          xcrun --sdk iphoneos swiftc \
+            -sdk "$SDK" -target arm64-apple-ios15.0 \
+            -swift-version 5 -O -parse-as-library \
+            App/*.swift -o "$APP/EffectCraft"
+
+          cp App/Info.plist "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $BUNDLE_ID" "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $APP_VERSION" "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${GITHUB_RUN_NUMBER}" "$APP/Info.plist"
+
+          cp -R "$WWW" "$APP/www"
+
+          SRC="$WWW/icon-512.png"
+          if [ -f "$SRC" ]; then
+            sips -s format jpeg "$SRC" --out build/icon.jpg >/dev/null
+            sips -s format png build/icon.jpg --out build/icon-opaque.png >/dev/null
+            mk() { sips -z "$2" "$2" build/icon-opaque.png --out "$APP/$1.png" >/dev/null; }
+            mk "AppIcon60x60@2x" 120
+            mk "AppIcon60x60@3x" 180
+            mk "AppIcon76x76@2x" 152
+            mk "AppIcon83.5x83.5@2x" 167
+          else
+            echo "Warning: icon-512.png not found, skipping icons"
+          fi
+
+          echo -n "APPL????" > "$APP/PkgInfo"
+          echo "App built successfully"
+          ls -la "$APP"
+
+      - name: Package IPA (unsigned)
+        run: |
+          set -euo pipefail
+          cd build
+          zip -qry EffectCraft-unsigned.ipa Payload
+          ls -lh EffectCraft-unsigned.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: EffectCraft-ipa
+          path: build/EffectCraft-unsigned.ipa
+          compression-level: 0
